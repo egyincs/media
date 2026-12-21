@@ -1,0 +1,42 @@
+# Egyincs: one post image -> 8 s silent 1080x1920 MP4 for TikTok (owner 21/12/2026, no music). Called by n8n EGY-49:
+#   POST /repos/egyincs/media/dispatches { "event_type": "tt_video", "client_payload": { "id", "image" } } -> commits ttv/<id>.mp4
+name: tt-video
+on:
+  repository_dispatch:
+    types: [tt_video]
+permissions:
+  contents: write
+concurrency:
+  group: tt-video-${{ github.event.client_payload.id }}
+  cancel-in-progress: false
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      # Payload values are only read as environment variables and checked before use (no script injection).
+      - name: Render and commit
+        env:
+          ID: ${{ github.event.client_payload.id }}
+          IMAGE: ${{ github.event.client_payload.image }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$ID" =~ ^[A-Za-z0-9-]{3,90}$ ]] || { echo "bad id"; exit 3; }
+          [[ "$IMAGE" =~ ^https://(raw\.githubusercontent\.com/egyincs/media/|wsrv\.nl/\?url=)[^[:space:]]{3,900}$ ]] || { echo "bad image"; exit 3; }
+          if gh api "repos/$REPO/contents/ttv/$ID.mp4" --silent 2>/dev/null; then echo "already there"; exit 0; fi
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null; }
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -m 60 -o in.img "$IMAGE"
+          ffmpeg -y -v error -i in.img -frames:v 1 still.png
+          ffmpeg -y -v error -loop 1 -framerate 30 -t 8 -i still.png -f lavfi -t 8 -i anullsrc=r=44100:cl=stereo -filter_complex \
+            "[0:v]split[a][b];[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,gblur=sigma=14,eq=brightness=-0.12,scale=1080:1920,setsar=1[bg];[b]scale=1040:1500:force_original_aspect_ratio=decrease,setsar=1,scale=w='trunc(iw*(1+0.035*t/8)/2)*2':h=-2:eval=frame[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2-60:shortest=1,format=yuv420p[v]" \
+            -map "[v]" -map 1:a -c:v libx264 -preset veryfast -crf 23 -r 30 -c:a aac -b:a 64k -movflags +faststart -t 8 out.mp4
+          base64 -w0 out.mp4 > out.b64
+          jq -n --rawfile c out.b64 --arg m "ttv $ID" '{message:$m, content:$c}' > body.json
+          for i in 1 2 3 4; do
+            if gh api -X PUT "repos/$REPO/contents/ttv/$ID.mp4" --input body.json --silent; then exit 0; fi
+            sleep $((i * 2))
+          done
+          exit 1
